@@ -1,149 +1,134 @@
-#include <iostream>
+#pragma once
+
 #include <libusb.h>
 
-#define VENDOR_ID 0x260d
-#define PRODUCT_ID 0x1074
-#define INTERFACE_NUM 1
-#define ALT_INTERFACE_NUM 0
+#include <array>
+#include <cstdint>
+#include <initializer_list>
+#include <string>
+
 class KlimBlazeX
 {
-private:
-    static KlimBlazeX *instance;
-    libusb_context *context;
-    libusb_device_handle *handle;
-    uint16_t vendorId;
-    uint16_t productId;
-    int16_t lastError;
-
-    KlimBlazeX(uint16_t vendorId, uint16_t productId)
-        : context(nullptr), handle(nullptr)
-    {
-        this->vendorId = vendorId;
-        this->productId = productId;
-        bind();
-        set20MinInactivity();
-    }
-
-    uint8_t claimInterface()
-    {
-        int lastError = LIBUSB_SUCCESS;
-        if (libusb_kernel_driver_active(handle, INTERFACE_NUM))
-        {
-            lastError = libusb_detach_kernel_driver(handle, INTERFACE_NUM);
-            if (lastError != LIBUSB_SUCCESS)
-                return lastError;
-        }
-
-        lastError = libusb_claim_interface(handle, INTERFACE_NUM);
-        return lastError == LIBUSB_SUCCESS;
-    }
-
-    uint8_t releaseInterface()
-    {
-        int lastError = libusb_release_interface(handle, INTERFACE_NUM);
-        if (lastError != LIBUSB_SUCCESS)
-            return false;
-        lastError = libusb_attach_kernel_driver(handle, INTERFACE_NUM);
-        if (lastError != LIBUSB_SUCCESS)
-            return false;
-        return true;
-    }
-
-    uint8_t sendData(uint8_t *data, size_t len)
-    {
-        if (claimInterface())
-        {
-            if (libusb_control_transfer(handle, 0x21, 0x09, 0x0308, 0x0001, data, len, 200) != len)
-            {
-                releaseInterface();
-                return false;
-            }
-        }
-        return releaseInterface();
-    }
-
 public:
-    static KlimBlazeX *getInstance(uint16_t vendorId = VENDOR_ID, uint16_t productId = PRODUCT_ID)
-    {
-        if (!instance)
-            instance = new KlimBlazeX(vendorId, productId);
-        return instance;
-    }
+    using Packet = std::array<uint8_t, 17>;
+
+    KlimBlazeX() = default;
 
     ~KlimBlazeX()
     {
-        releaseInterface();
-        libusb_close(handle);
-        if (context)
-            libusb_exit(context);
+        close();
+        if (context_)
+            libusb_exit(context_);
     }
 
-    uint8_t setNeon(uint8_t async = false)
-    {
-        uint8_t data[] = {0x08, 0x07, 0x00, 0x00, 0xa0, 0x07, 0x03, 0x00, 0xff, 0xf8, 0x96, 0x96, 0x2f, 0x00, 0x00, 0x00, 0x4a};
-        return sendData(data, sizeof(data));
-    }
+    KlimBlazeX(const KlimBlazeX &) = delete;
+    KlimBlazeX &operator=(const KlimBlazeX &) = delete;
 
-    uint8_t setStream()
+    bool bind(uint16_t vendorId, uint16_t productId)
     {
-        uint8_t data[] = {0x08, 0x07, 0x00, 0x00, 0xa0, 0x07, 0x00, 0x00, 0xff, 0xf8, 0x03, 0xfc, 0x5f, 0x00, 0x00, 0x00, 0x4a};
-        return sendData(data, sizeof(data));
-    }
-
-    uint8_t setColor(uint8_t r, uint8_t g, uint8_t b)
-    {
-        uint8_t parity_bit = 85 - (r + g + b) % 256;
-        uint8_t light = 0xff;
-        uint8_t speed = 0xff; // maybe speed
-        uint8_t data[] = {0x08, 0x07, 0x00, 0x00, 0xa0, 0x07, 0x02, r, g, b, light, speed, parity_bit, 0x00, 0x00, 0x00, 0x4a};
-        return sendData(data, sizeof(data));
-    }
-
-    uint8_t set20MinInactivity()
-    {
-        uint8_t data[] = {0x08, 0x07, 0x00, 0x00, 0xad, 0x02, 0x78, 0xdd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x42};
-        return sendData(data, sizeof(data));
-    }
-
-    uint8_t bind()
-    {
-        if (handle)
-            libusb_close(handle);
-        if (context)
-            libusb_exit(context);
-        lastError = libusb_init(&context);
-        if (lastError != LIBUSB_SUCCESS)
-            return false;
-
-        handle = libusb_open_device_with_vid_pid(context, vendorId, productId);
-        if (!handle)
+        close();
+        if (!context_)
         {
-            lastError = -99;
+            lastError_ = libusb_init(&context_);
+            if (lastError_ != LIBUSB_SUCCESS)
+            {
+                context_ = nullptr;
+                return false;
+            }
+        }
+
+        handle_ = libusb_open_device_with_vid_pid(context_, vendorId, productId);
+        if (!handle_)
+        {
+            lastError_ = LIBUSB_ERROR_NO_DEVICE;
             return false;
         }
 
-        lastError = libusb_set_interface_alt_setting(handle, INTERFACE_NUM, ALT_INTERFACE_NUM);
+        libusb_set_auto_detach_kernel_driver(handle_, 1);
+        lastError_ = LIBUSB_SUCCESS;
         return true;
     }
 
-    uint8_t isBind()
+    bool isBind() const
     {
-        if (!handle)
+        if (!handle_)
             return false;
-        return libusb_kernel_driver_active(handle, INTERFACE_NUM) == 1;
+        const int status = libusb_kernel_driver_active(handle_, INTERFACE_NUM);
+        return status >= 0 || status == LIBUSB_ERROR_NOT_SUPPORTED;
     }
 
-    int16_t getLastErrorCode()
+    bool setNeon() { return send(makePacket(LIGHTING, {0x03, 0x00, 0xff, 0xf8, 0x96, 0x96})); }
+    bool setStream() { return send(makePacket(LIGHTING, {0x00, 0x00, 0xff, 0xf8, 0x03, 0xfc})); }
+    bool setColor(uint8_t r, uint8_t g, uint8_t b)
     {
-        return lastError;
+        return send(makePacket(LIGHTING, {0x02, r, g, b, 0xff, 0xff}));
     }
-    std::string getMessageError()
+    bool set20MinInactivity() { return send(makePacket(INACTIVITY, {0x78})); }
+
+    int getLastErrorCode() const { return lastError_; }
+    std::string getMessageError() const { return libusb_strerror(static_cast<libusb_error>(lastError_)); }
+
+    static Packet makePacket(uint8_t address, std::initializer_list<uint8_t> data)
     {
-        const char *error_message = libusb_strerror(lastError);
-        if (error_message)
-            return std::string(error_message);
+        Packet packet{0x08, 0x07, 0x00, 0x00, address, static_cast<uint8_t>(data.size() + 1)};
+
+        std::size_t i = 6;
+        uint8_t sum = 0;
+        for (uint8_t byte : data)
+        {
+            packet[i++] = byte;
+            sum = static_cast<uint8_t>(sum + byte);
+        }
+        packet[i] = static_cast<uint8_t>(CHECKSUM - sum);
+
+        sum = 0;
+        for (uint8_t byte : packet)
+            sum = static_cast<uint8_t>(sum + byte);
+        packet.back() = static_cast<uint8_t>(CHECKSUM - sum);
+        return packet;
+    }
+
+private:
+    static constexpr int INTERFACE_NUM = 1;
+    static constexpr uint8_t LIGHTING = 0xa0;
+    static constexpr uint8_t INACTIVITY = 0xad;
+    static constexpr uint8_t CHECKSUM = 0x55;
+    static constexpr unsigned TIMEOUT_MS = 200;
+
+    void close()
+    {
+        if (handle_)
+            libusb_close(handle_);
+        handle_ = nullptr;
+    }
+
+    bool send(Packet packet)
+    {
+        if (!handle_)
+        {
+            lastError_ = LIBUSB_ERROR_NO_DEVICE;
+            return false;
+        }
+
+        lastError_ = libusb_claim_interface(handle_, INTERFACE_NUM);
+        if (lastError_ != LIBUSB_SUCCESS)
+            return false;
+
+        const int sent = libusb_control_transfer(handle_, 0x21, 0x09, 0x0308, INTERFACE_NUM,
+                                                 packet.data(), packet.size(), TIMEOUT_MS);
+        const int released = libusb_release_interface(handle_, INTERFACE_NUM);
+
+        if (sent < 0)
+            lastError_ = sent;
+        else if (sent != static_cast<int>(packet.size()))
+            lastError_ = LIBUSB_ERROR_IO;
         else
-            return "Unknown error";
+            lastError_ = released;
+
+        return lastError_ == LIBUSB_SUCCESS;
     }
+
+    libusb_context *context_ = nullptr;
+    libusb_device_handle *handle_ = nullptr;
+    int lastError_ = LIBUSB_SUCCESS;
 };
-KlimBlazeX *KlimBlazeX::instance = nullptr;

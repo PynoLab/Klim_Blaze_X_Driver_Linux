@@ -1,179 +1,140 @@
-#include <iostream>
-#include <fstream>
-#include <unistd.h>
-#include "KlimBlazeX.h"
-#include "Battery.h"
-#include <cmath>
+#include <algorithm>
+#include <array>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <syslog.h>
-#include <signal.h>
-#include <stdlib.h>
-#include <sys/stat.h>
+#include <unistd.h>
 
-#define DELAY_SEC 2
-#define LOG_NAME "KlimBlazeX"
-using namespace std;
+#include "Battery.h"
+#include "KlimBlazeX.h"
 
-uint8_t *HSVToRGB(uint8_t h, uint8_t s, uint8_t v)
+namespace
 {
-    double c = v * s;
-    double x = c * (1 - abs(fmod((h / 60.0), 2) - 1));
-    double m = v - c;
+    constexpr uint16_t VENDOR_ID = 0x260d;
+    constexpr std::array<uint16_t, 2> PRODUCT_IDS = {0x1113, 0x0000};
+    constexpr unsigned DELAY_SEC = 5;
+    constexpr int LOW_BATTERY = 20;
+    constexpr int LEVEL_STEP = 3;
 
-    double r, g, b;
-    if (h >= 0 && h < 60)
+    enum class Mode
     {
-        r = c;
-        g = x;
-        b = 0;
-    }
-    else if (h >= 60 && h < 120)
+        None,
+        Error,
+        Charging,
+        Level
+    };
+
+    volatile std::sig_atomic_t running = 1;
+
+    void stop(int) { running = 0; }
+
+    void logMessage(int priority, const std::string &message)
     {
-        r = x;
-        g = c;
-        b = 0;
-    }
-    else if (h >= 120 && h < 180)
-    {
-        r = 0;
-        g = c;
-        b = x;
-    }
-    else if (h >= 180 && h < 240)
-    {
-        r = 0;
-        g = x;
-        b = c;
-    }
-    else if (h >= 240 && h < 300)
-    {
-        r = x;
-        g = 0;
-        b = c;
-    }
-    else
-    {
-        r = c;
-        g = 0;
-        b = x;
+        syslog(priority, "%s", message.c_str());
     }
 
-    static uint8_t rgb[3];
-    rgb[0] = static_cast<uint8_t>((r + m) * 255);
-    rgb[1] = static_cast<uint8_t>((g + m) * 255);
-    rgb[2] = static_cast<uint8_t>((b + m) * 255);
-
-    return rgb;
-}
-
-void log(uint8_t level, const string msg)
-{
-    openlog(LOG_NAME, 0, LOG_DAEMON);
-
-    string fullMsg = msg;
-    syslog(level, "%s", fullMsg.c_str());
-    closelog();
-}
-
-void logError(const string msg)
-{
-    cerr << msg << endl;
-    log(LOG_ERR, msg);
-}
-
-void logInfo(const string msg)
-{
-
-    cout << msg << endl;
-    log(LOG_INFO, msg);
-}
-
-void createDaemon()
-{
-    pid_t pid = fork();
-
-    if (pid < 0)
-        exit(EXIT_FAILURE);
-
-    if (pid > 0)
-        exit(EXIT_SUCCESS);
-
-    if (setsid() < 0)
-        exit(EXIT_FAILURE);
-
-    signal(SIGCHLD, SIG_IGN);
-    signal(SIGHUP, SIG_IGN);
-
-    umask(0);
-
-    chdir("/");
-
-    for (int x = sysconf(_SC_OPEN_MAX); x >= 0; x--)
+    bool connect(KlimBlazeX &mouse)
     {
-        close(x);
+        for (uint16_t productId : PRODUCT_IDS)
+        {
+            if (mouse.bind(VENDOR_ID, productId))
+            {
+                mouse.set20MinInactivity();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool showLevel(KlimBlazeX &mouse, int level)
+    {
+        if (level <= LOW_BATTERY)
+            return mouse.setColor(255, 0, 0);
+
+        const int hue = std::min(level, 100) * 120 / 100;
+        const auto red = static_cast<uint8_t>(std::min(255, (120 - hue) * 255 / 60));
+        const auto green = static_cast<uint8_t>(std::min(255, hue * 255 / 60));
+        return mouse.setColor(red, green, 0);
     }
 }
 
 int main()
 {
+    openlog("KlimBlazeX", LOG_PID | LOG_PERROR, LOG_DAEMON);
+
     if (geteuid() != 0)
     {
-        logError("You need to be root");
-        return -1;
+        logMessage(LOG_ERR, "You need to be root");
+        return EXIT_FAILURE;
     }
 
-    createDaemon();
-    logInfo("Daemon started, pid " + to_string(getpid()));
-
-    KlimBlazeX *mouse = KlimBlazeX::getInstance();
-    Battery *battery = Battery::getInstance();
-    int8_t prevBatteryLevel = 200, actualBatteryLevel = -1;
-    uint8_t *rgb = new uint8_t[3];
-    while (true)
+    if (daemon(0, 0) != 0)
     {
-        if (!mouse->isBind())
+        logMessage(LOG_ERR, "Unable to start daemon");
+        return EXIT_FAILURE;
+    }
+
+    std::signal(SIGTERM, stop);
+    std::signal(SIGINT, stop);
+    std::signal(SIGHUP, SIG_IGN);
+    logMessage(LOG_INFO, "Daemon started");
+
+    KlimBlazeX mouse;
+    Battery battery;
+    Mode mode = Mode::None;
+    int shownLevel = 0;
+    bool connected = false;
+
+    while (running)
+    {
+        if (!mouse.isBind())
         {
-            logError(mouse->getMessageError() + " (" + to_string(mouse->getLastErrorCode()) + ")");
-            logInfo("Try rebinding");
-            while (!mouse->isBind())
-                mouse->bind();
-            prevBatteryLevel = 200;
-            logInfo("Rebind");
-        }
-        if (battery->getBatteryLevel() < 0 || battery->getBatteryPlugged() < 0)
-        {
-            logError("Unable to read battery level or AC file");
-            mouse->setColor(255, 255, 255);
-            while (battery->getBatteryLevel() < 0 || battery->getBatteryPlugged() < 0)
+            if (connected)
+                logMessage(LOG_ERR, "Mouse disconnected");
+
+            connected = connect(mouse);
+            mode = Mode::None;
+
+            if (!connected)
+            {
                 sleep(DELAY_SEC);
+                continue;
+            }
+            logMessage(LOG_INFO, "Mouse connected");
         }
 
-        if (battery->getBatteryPlugged() > 0)
-            {
-                mouse->setStream();
-                while (battery->getBatteryPlugged() > 0)
-                    sleep(DELAY_SEC);
-                prevBatteryLevel = 200;
-            }
+        const int level = battery.getBatteryLevel();
+        const int plugged = battery.getBatteryPlugged();
 
-        actualBatteryLevel = battery->getBatteryLevel();
-
-        if (abs(prevBatteryLevel - actualBatteryLevel) > 3)
+        if (level < 0 || plugged < 0)
         {
-            if (actualBatteryLevel < 21)
+            if (mode != Mode::Error)
             {
-                rgb[0] = 255;
-                rgb[1] = rgb[2] = 0;
+                logMessage(LOG_ERR, "Unable to read battery level or AC file");
+                if (mouse.setColor(255, 255, 255))
+                    mode = Mode::Error;
             }
-            else
-                rgb = HSVToRGB((actualBatteryLevel * 120) / 100, 1, 1);
-
-            mouse->setColor(rgb[0], rgb[1], rgb[2]);
-            prevBatteryLevel = actualBatteryLevel;
+        }
+        else if (plugged > 0)
+        {
+            if (mode != Mode::Charging && mouse.setStream())
+                mode = Mode::Charging;
+        }
+        else if (mode != Mode::Level || std::abs(shownLevel - level) > LEVEL_STEP)
+        {
+            if (showLevel(mouse, level))
+            {
+                mode = Mode::Level;
+                shownLevel = level;
+            }
         }
 
         sleep(DELAY_SEC);
     }
 
-    delete[] rgb;
-    return 0;
+    logMessage(LOG_INFO, "Daemon stopped");
+    closelog();
+    return EXIT_SUCCESS;
 }

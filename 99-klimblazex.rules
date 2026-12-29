@@ -1,2 +1,2 @@
-SUBSYSTEM=="usb", ATTR{idVendor}=="260d", ATTR{idProduct}=="1074", ACTION=="add", RUN+="/bin/systemctl start klimbxd.service"
-SUBSYSTEM=="usb", ENV{PRODUCT}="260d/1074/1332", ACTION=="remove", RUN+="/bin/systemctl stop klimbxd.service"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="260d", ATTR{idProduct}=="1074|1113", RUN+="/bin/systemctl --no-block start klimbxd.service"
+ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="260d/1074/*|260d/1113/*", RUN+="/bin/systemctl --no-block stop klimbxd.service"

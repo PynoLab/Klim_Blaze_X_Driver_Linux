@@ -1,38 +1,31 @@
 #!/bin/bash
+set -euo pipefail
 
-# Check if script is run as root
 if [[ $EUID -ne 0 ]]; then
-   echo "This script must be run as root" 
-   exit 1
+    echo "This script must be run as root" >&2
+    exit 1
 fi
 
-# Define variables
 DAEMON_NAME="klimbxd"
-FILE_SERVICE="klimbxd.service"
+FILE_SERVICE="$DAEMON_NAME.service"
 FILE_RULES="99-klimblazex.rules"
 
-systemctl stop "$FILE_SERVICE" || { echo "Klimbxd.service stopped or does not exist"; }
-# Install dependencies
-apt-get install libusb-1.0-0-dev -y || { echo "Failed to install dependencies"; exit 1; }
+cd "$(dirname "$(readlink -f "$0")")"
 
-# Compile code
-make || { echo "Failed to compile code"; exit 1; }
+apt-get install -y build-essential pkg-config libusb-1.0-0-dev
 
-# Remove existing files and copy new ones
-rm -f "/bin/$DAEMON_NAME"
-cp main "/bin/$DAEMON_NAME"
-rm -f "/lib/systemd/system/$FILE_SERVICE" 
-cp "$FILE_SERVICE" "/lib/systemd/system/"
-rm -f "/etc/udev/rules.d/$FILE_RULES"
-cp "$FILE_RULES" "/etc/udev/rules.d/"
+make
 
-# Reload udev rules and trigger
-udevadm control --reload-rules && udevadm trigger
+systemctl stop "$FILE_SERVICE" 2>/dev/null || true
 
-# Reload systemd daemon
+install -m 755 main "/bin/$DAEMON_NAME"
+install -m 644 "$FILE_SERVICE" "/etc/systemd/system/$FILE_SERVICE"
+install -m 644 "$FILE_RULES" "/etc/udev/rules.d/$FILE_RULES"
+rm -f "/lib/systemd/system/$FILE_SERVICE"
+
+udevadm control --reload-rules
 systemctl daemon-reload
+systemctl enable "$FILE_SERVICE"
+systemctl restart "$FILE_SERVICE"
 
-# Enable and start the service
-systemctl enable "$DAEMON_NAME.service"
-systemctl start "$DAEMON_NAME.service"
-
+echo "$DAEMON_NAME installed"

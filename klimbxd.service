@@ -1,5 +1,5 @@
 [Unit]
-Description = My Custom Service
+Description = KLIM Blaze X LED daemon
 
 [Service]
 Type = forking
@@ -7,3 +7,4 @@ ExecStart = /bin/klimbxd
 Restart = on-failure
 
 [Install]
+WantedBy = multi-user.target
